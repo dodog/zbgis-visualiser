@@ -9,7 +9,7 @@ This tool allows visualization and information fetching of all E &amp; C-ground 
 1. Install the [Tampermonkey](https://www.tampermonkey.net/index.php) or [Violentmonkey](https://violentmonkey.github.io/) browser extension
 2. In the Tampermonkey **Settings** tab, **General** section, set **Config mode** to ```Advanced```
 3. In the Tampermonkey **Settings** tab, **Security** section, set **Allow scripts to access cookies** to ```All``` and click **Save** button under the section
-4. Open [zbgis-visualiser.user.js](https://raw.githubusercontent.com/palsoft333/zbgis-visualiser/refs/heads/main/zbgis-visualiser.user.js) and confirm the installation
+4. Open [zbgis-visualiser.user.js](https://raw.githubusercontent.com/dodog/zbgis-visualiser/refs/heads/main/zbgis-visualiser.user.js) and confirm the installation
 
 If you installed an older version (```zbgis-visualiser.js```), remove it and install the script again, as the file name has changed.
 
