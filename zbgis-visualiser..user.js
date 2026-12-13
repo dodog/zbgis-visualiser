@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         ZBGIS visualiser
 // @namespace    http://tampermonkey.net/
-// @version      1.2.0
-// @updateURL    https://raw.githubusercontent.com/palsoft333/zbgis-visualiser/refs/heads/main/zbgis-visualiser.js
-// @downloadURL  https://raw.githubusercontent.com/palsoft333/zbgis-visualiser/refs/heads/main/zbgis-visualiser.js
+// @version      1.3.0
+// @updateURL    https://raw.githubusercontent.com/palsoft333/zbgis-visualiser/refs/heads/main/zbgis-visualiser.user.js
+// @downloadURL  https://raw.githubusercontent.com/palsoft333/zbgis-visualiser/refs/heads/main/zbgis-visualiser.user.js
 // @description  Tool that allows visualization and information retrieval of all E & C-ground plots for a given name in Slovak Cadastre of Real Estate
 // @author       Palsoft
 // @match        https://zbgis.skgeodesy.sk/*
@@ -15,15 +15,19 @@
 (async function() {
     'use strict';
 
-    const cs = await GM.cookie.list({ url: 'https://zbgis.skgeodesy.sk/', partitionKey: {} });
+    let cs = [];
 
     function checkCaptcha() {
         const cookie = cs.find(c => c.name === '.ESKN_RECAPTCHA');
-        if (!cookie) {
-            alert('Error: CAPTCHA not solved. Please solve the CAPTCHA by clicking on the map and then reload the page.');
-            return false;
+        return cookie ? cookie.value : '';
+    }
+
+    async function refreshCookies() {
+        try {
+            cs = await GM.cookie.list({ url: 'https://zbgis.skgeodesy.sk/', partitionKey: {} });
+        } catch (e) {
+            console.warn('ZBGIS visualiser: cannot read cookies', e);
         }
-        return cookie.value;
     }
 
     let progressData = { current: 0, total: 0 };
@@ -98,7 +102,9 @@
     function parseJson(response, url) {
         if (response.status < 200 || response.status >= 300) {
             if (response.status === 401 || response.status === 403) {
-                throw new Error(`Unauthorized (HTTP ${response.status}): CAPTCHA cookie missing or expired. Reload the page and solve the CAPTCHA.`);
+                const error = new Error(`Unauthorized (HTTP ${response.status}): CAPTCHA cookie missing or expired. Reload the page and solve the CAPTCHA.`);
+                error.unauthorized = true;
+                throw error;
             }
             throw new Error(`Request failed (HTTP ${response.status}): ${url}`);
         }
@@ -109,13 +115,13 @@
         }
     }
 
-    async function fetchAllParticipants(url, cookie) {
-        console.log(url);
-        const response = await new Promise((resolve, reject) => {
+    function sendRequest(url) {
+        const cookie = checkCaptcha();
+        return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method: 'GET',
                 url: url,
-                headers: { 'Cookie': `.ESKN_RECAPTCHA=${cookie}` },
+                headers: cookie ? { 'Cookie': `.ESKN_RECAPTCHA=${cookie}` } : {},
                 onload: (response) => {
                     try {
                         resolve(parseJson(response, url));
@@ -126,22 +132,67 @@
                 onerror: reject
             });
         });
+    }
+
+    async function requestJson(url) {
+        let notice = null;
+        const progress = () => document.getElementById('search-progress');
+        try {
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    return await sendRequest(url);
+                } catch (e) {
+                    // give up after about 3 minutes or when cancelled
+                    if (!e.unauthorized || shouldStop || attempt >= 60) throw e;
+                }
+                if (!notice) {
+                    if (progress()) progress().style.display = 'none';
+                    notice = document.createElement('div');
+                    notice.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);background:white;padding:10px;border:1px solid #ccc;z-index:10001;';
+                    notice.textContent = 'Please solve the CAPTCHA (click on the map if it is not shown). Loading will continue automatically. ';
+                    const cancel = document.createElement('button');
+                    cancel.textContent = 'Cancel';
+                    cancel.addEventListener('click', () => { shouldStop = true; });
+                    notice.appendChild(cancel);
+                    document.body.appendChild(notice);
+                }
+                await new Promise(r => setTimeout(r, 3000));
+                await refreshCookies();
+            }
+        } finally {
+            if (notice) {
+                notice.remove();
+                if (progress()) progress().style.display = '';
+            }
+        }
+    }
+
+    async function fetchAllParticipants(url) {
+        console.log(url);
+        const response = await requestJson(url);
         
         let allItems = [...response.value];
         
         if (response['@odata.nextLink']) {
-            const nextItems = await fetchAllParticipants(response['@odata.nextLink'], cookie);
+            const nextItems = await fetchAllParticipants(response['@odata.nextLink']);
             allItems = allItems.concat(nextItems);
         }
         
         return allItems;
     }
 
-    async function searchParcels(id, ku) {
+    async function findSubjectId(ku, folioNo, order) {
+        const url = `https://kataster.skgeodesy.sk/PortalODataPublic/Participants?$filter=CadastralUnit/Code%20eq%20${ku}%20and%20OwnershipRecord/Folio/No%20eq%20${folioNo}%20and%20OwnershipRecord/Order%20eq%20${order}&$select=Name&$expand=Subjects($select=Id)`;
+        const items = await fetchAllParticipants(url);
+        const subject = items[0]?.Subjects?.[0];
+        if (!subject) throw new Error('No person found for this ownership record.');
+        return subject.Id;
+    }
+
+    async function searchParcels({ ku, id, folioNo, order }) {
         if (!isEnabled) return;
         
-        const cookie = checkCaptcha();
-        if (!cookie) return;
+        await refreshCookies();
         
         // Clear existing graphics
         if (unsafeWindow.zbgismap?._accessor?.obj?.view?.graphics) {
@@ -152,9 +203,11 @@
         
         let loadError = null;
         try {
-            const url = `https://kataster.skgeodesy.sk/PortalODataPublic/Participants?$filter=Subjects/any(p:%20p/Id%20eq%20${id})%20and%20Municipality/Code%20eq%20${ku}&$select=Name&$expand=Municipality($select=Name;$expand=District($select=Name)),OwnershipRecord($select=Id,Order;$expand=Folio($select=No,Id,OwnersCount,CountOfParcelsC,CountOfParcelsE)),CadastralUnit($select=Name,Code)&$orderby=OwnershipRecord/Folio/No,OwnershipRecord/Order&$skip=0`;
+            const unitField = id ? 'Municipality' : 'CadastralUnit';
+            const subjectId = id || await findSubjectId(ku, folioNo, order);
+            const url = `https://kataster.skgeodesy.sk/PortalODataPublic/Participants?$filter=Subjects/any(p:%20p/Id%20eq%20${subjectId})%20and%20${unitField}/Code%20eq%20${ku}&$select=Name&$expand=Municipality($select=Name;$expand=District($select=Name)),OwnershipRecord($select=Id,Order;$expand=Folio($select=No,Id,OwnersCount,CountOfParcelsC,CountOfParcelsE)),CadastralUnit($select=Name,Code)&$orderby=OwnershipRecord/Folio/No,OwnershipRecord/Order&$skip=0`;
             
-            const allItems = await fetchAllParticipants(url, cookie);
+            const allItems = await fetchAllParticipants(url);
             const actualName = allItems[0]?.Name;
             
             // Count total parcels
@@ -186,10 +239,9 @@
     }
     
     async function loadParcels(folioId, name) {
-        const cookie = checkCaptcha();
         const url = `https://kataster.skgeodesy.sk/PortalODataPublic/ParcelsE?$filter=FolioId%20eq%20${folioId}&$select=Id,No,NoFull,Area&$orderby=NoSort&$skip=0`;
         
-        const allParcels = await fetchAllParticipants(url, cookie);
+        const allParcels = await fetchAllParticipants(url);
         
         for (const parcel of allParcels) {
             if (shouldStop) break;
@@ -200,10 +252,9 @@
     }
     
     async function loadParcelsC(folioId, name) {
-        const cookie = checkCaptcha();
         const url = `https://kataster.skgeodesy.sk/PortalODataPublic/ParcelsC?$filter=FolioId%20eq%20${folioId}&$select=Id,No,Area&$skip=0`;
         
-        const allParcels = await fetchAllParticipants(url, cookie);
+        const allParcels = await fetchAllParticipants(url);
         
         for (const parcel of allParcels) {
             if (shouldStop) break;
@@ -260,10 +311,9 @@
     }
 
     async function getParcelShare(parcelId, area, name, type) {
-        const cookie = checkCaptcha();
         const url = `https://kataster.skgeodesy.sk/PortalODataPublic/Parcels${type}(${parcelId})/Kn.Participants?$filter=Type/Code%20eq%201&$select=Id,Name,ValidTo,Numerator,Denominator&$expand=OwnershipRecord($select=Order)&$orderby=OwnershipRecord/Order&$skip=0`;
         
-        const allParticipants = await fetchAllParticipants(url, cookie);
+        const allParticipants = await fetchAllParticipants(url);
         
         for (const participant of allParticipants) {
             if (participant.Name === name) {
@@ -277,24 +327,9 @@
     }
 
     async function addParcelToMap(parcelId, name, type) {
-        const cookie = checkCaptcha();
         const mapService = type === 'E' ? 'parcels_e_view' : 'parcels_c_view';
         const url = `https://kataster.skgeodesy.sk/eskn/rest/services/VRM/${mapService}/MapServer/0/query?objectIds=${parcelId}&returnGeometry=true&outSR=4326&f=json&outFields=DESCRIPTIVE_AREA_OF_PARCEL,PARCEL_NUMBER`;
-        const response = await new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
-                method: 'GET',
-                url: url,
-                headers: { 'Cookie': `.ESKN_RECAPTCHA=${cookie}` },
-                onload: (response) => {
-                    try {
-                        resolve(parseJson(response, url));
-                    } catch (e) {
-                        reject(e);
-                    }
-                },
-                onerror: reject
-            });
-        });
+        const response = await requestJson(url);
       
         if (response.features && response.features[0]) {
             const feature = response.features[0];
@@ -481,12 +516,12 @@
             
             const urlPattern = /\/kataster\/detail\/kataster\/fyzicka-osoba\/mu\/(\d+)\/(\d+)/;
             const match = currentPath.match(urlPattern);
+            const participant = currentPath.match(/\/kataster\/detail\/kataster\/participant\/(\d+)\/(\d+)\/(\d+)/);
             
             if (match) {
-                const ku = match[1];
-                const id = match[2];
-                
-                searchParcels(id, ku);
+                searchParcels({ ku: match[1], id: match[2] });
+            } else if (participant) {
+                searchParcels({ ku: participant[1], folioNo: participant[2], order: participant[3] });
             }
         }
     }
